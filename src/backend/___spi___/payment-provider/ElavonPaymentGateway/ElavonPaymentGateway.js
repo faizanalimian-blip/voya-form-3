@@ -1,6 +1,8 @@
 //import * as paymentProvider from 'interfaces-psp-v1-payment-service-provider';
 import { getSecret } from 'wix-secrets-backend';
 import wixData from 'wix-data';
+import { members } from 'wix-members-backend';
+import { elevate } from 'wix-auth';
 
 // ─── Helper: Load all Elavon credentials from Secrets Manager ─────────────────
 async function loadCredentials() {
@@ -52,114 +54,149 @@ export const connectAccount = async (options, context) => {
 };
 
  
+// Dec 2026 (client review 5a, 5b, 5d, 6):
+//   - ElavonSessions is written with suppressAuth, so the collection can be
+//     set to Admin-only (it was readable and writable by anyone).
+//   - The record now also stores the amount, currency and Elavon session id,
+//     so the return page / webhook / poll can check that the money Elavon took
+//     is exactly what this Wix payment asked for (elavonCore.verifyMatch).
+//   - Elavon order description = the real item names (was always
+//     "Voyaform Pricing Plan").
+//   - Shopper email: billing email, else shipping email, else the member's
+//     login email (so it doesn't go blank if checkout stops asking for billing).
+//   - Failures carry a Wix reasonCode (6000) so Wix shows them as failed.
+//   - refundTransaction now REFUSES (reasonCode 3022) instead of returning {},
+//     which Wix counted as a successful refund although no money moved.
+const SITE_URL = "https://www.voyaform.com";
+
+function itemDescription(order) {
+  const names = (order?.description?.items || [])
+    .map(i => String(i?.name || '').trim())
+    .filter(Boolean);
+  const text = names.join(', ') || 'VOYAFORM';
+  return text.length > 250 ? text.slice(0, 247) + '...' : text;
+}
+
+async function shopperEmail(order) {
+  const d = order?.description || {};
+  const direct = d.billingAddress?.email || d.shippingAddress?.email || '';
+  if (direct) return direct;
+  const buyerId = d.buyerInfo?.buyerId;
+  if (!buyerId) return '';
+  try {
+    const getMember = elevate(members.getMember);
+    const m = await getMember(buyerId, { fieldsets: ['FULL'] });
+    return m?.loginEmail || '';
+  } catch (err) {
+    return ''; // buyerId may not be a member (guest) — the email is optional for Elavon
+  }
+}
+
+const fail = (errorCode, errorMessage) => ({ reasonCode: 6000, errorCode, errorMessage: errorMessage || errorCode });
+
 export const createTransaction = async (options, context) => {
   try {
-    const { baseUrl, username, secret } = await loadCredentials();
-    const headers = makeHeaders(username, secret);
     const wixTxId = options.wixTransactionId;
-    const siteUrl = "https://www.voyaform.com";
+    const totalAmount = options.order?.description?.totalAmount;
+    const currency    = options.order?.description?.currency;
 
-    // ── Validate amount and currency ────────────────────────────────────────
-    if (!options.order.description.totalAmount || !options.order.description.currency) {
+    if (!totalAmount || !currency) {
       console.error("createTransaction: missing amount or currency");
-      return { errorCode: "INVALID_AMOUNT" };
+      return fail("INVALID_AMOUNT");
     }
-
-    const rawAmount = parseInt(options.order.description.totalAmount);
+    const rawAmount = parseInt(totalAmount, 10);
     if (isNaN(rawAmount) || rawAmount <= 0) {
-      console.error("createTransaction: invalid totalAmount:", options.order.description.totalAmount);
-      return { errorCode: "INVALID_AMOUNT" };
+      console.error("createTransaction: invalid totalAmount:", totalAmount);
+      return fail("INVALID_AMOUNT");
     }
+    // Wix sends minor units ("10000" = 100.00 PLN); Elavon wants "100.00"
+    const amount = (rawAmount / 100).toFixed(2);
 
-    // Wix sends totalAmount in minor units ("10000" = 100.00 PLN)
-    // Elavon expects decimal string ("100.00")
-    const amount   = (rawAmount / 100).toFixed(2);
-    const currency = options.order.description.currency;
+    const [{ baseUrl, username, secret }, email] = await Promise.all([loadCredentials(), shopperEmail(options.order)]);
+    const headers = makeHeaders(username, secret);
 
-    // ── Store Wix returnUrls in ElavonSessions collection ───────────────────
-    try {
-      await wixData.save("ElavonSessions", {
-        wixTxId:    wixTxId,
-        successUrl: options.order.returnUrls.successUrl || "",
-        errorUrl:   options.order.returnUrls.errorUrl   || "",
-        cancelUrl:  options.order.returnUrls.cancelUrl  || "",
-        pendingUrl: options.order.returnUrls.pendingUrl || ""
-      });
-      console.log("ElavonSessions saved for wixTxId:", wixTxId);
-    } catch (err) {
-      console.error("Failed to save ElavonSessions:", err);
-      // Non-fatal — continue with transaction
-    }
-
-    // ── CALL 1: Create Elavon Order ─────────────────────────────────────────
-    /** @type {any} */
-    let order;
+    // ── CALL 1: Elavon order ────────────────────────────────────────────────
     const orderRes = await fetch(`${baseUrl}/orders`, {
       method:  "POST",
-      headers: headers,
+      headers,
       body: JSON.stringify({
         total:           { amount, currencyCode: currency },
         customReference: wixTxId,
-        description:     "Voyaform Pricing Plan"
+        description:     itemDescription(options.order)
       })
     });
-
     if (!orderRes.ok) {
       console.error("POST /orders failed:", await orderRes.text());
-      return { errorCode: "ORDER_CREATION_FAILED" };
+      return fail("ORDER_CREATION_FAILED");
     }
-
-    order = await orderRes.json();
-
+    /** @type {any} */
+    const order = await orderRes.json();
     if (!order.href) {
       console.error("POST /orders: no href in response", order);
-      return { errorCode: "ORDER_CREATION_FAILED" };
+      return fail("ORDER_CREATION_FAILED");
     }
 
-    // ── CALL 2: Create Elavon Payment Session ───────────────────────────────
-    /** @type {any} */
-    let session;
-    const sessionRes = await fetch(`${baseUrl}/payment-sessions`, {
-      method:  "POST",
-      headers: headers,
-      body: JSON.stringify({
-        order:                order.href,
-        hppType:              "fullPageRedirect",
-        returnUrl:            `${siteUrl}/_functions/elavonReturn?wixTx=${wixTxId}`,
-        cancelUrl:            `${siteUrl}/_functions/elavonCancel?wixTx=${wixTxId}`,
-        customReference:      wixTxId,
-        doCreateTransaction:  "true",
-        shopperEmailAddress:  options.order.description.billingAddress?.email || ""
-      })
-    });
+    // ── CALL 2: Elavon payment session ──────────────────────────────────────
+    const sessionBody = {
+      order:               order.href,
+      hppType:             "fullPageRedirect",
+      returnUrl:           `${SITE_URL}/_functions/elavonReturn?wixTx=${encodeURIComponent(wixTxId)}`,
+      cancelUrl:           `${SITE_URL}/_functions/elavonCancel?wixTx=${encodeURIComponent(wixTxId)}`,
+      customReference:     wixTxId,
+      doCreateTransaction: "true"
+    };
+    if (email) sessionBody.shopperEmailAddress = String(email).slice(0, 254);
 
+    const sessionRes = await fetch(`${baseUrl}/payment-sessions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(sessionBody)
+    });
     if (!sessionRes.ok) {
       console.error("POST /payment-sessions failed:", await sessionRes.text());
-      return { errorCode: "SESSION_CREATION_FAILED" };
+      return fail("SESSION_CREATION_FAILED");
     }
-
-    session = await sessionRes.json();
-
+    /** @type {any} */
+    const session = await sessionRes.json();
     if (!session.url) {
       console.error("POST /payment-sessions: no url in response", session);
-      return { errorCode: "SESSION_CREATION_FAILED" };
+      return fail("SESSION_CREATION_FAILED");
+    }
+
+    // ── Remember this payment (Admin-only collection → suppressAuth) ────────
+    try {
+      await wixData.insert("ElavonSessions", {
+        wixTxId,
+        elavonSessionId: session.id,
+        amount,
+        currency,
+        successUrl: options.order?.returnUrls?.successUrl || "",
+        errorUrl:   options.order?.returnUrls?.errorUrl   || "",
+        cancelUrl:  options.order?.returnUrls?.cancelUrl  || "",
+        pendingUrl: options.order?.returnUrls?.pendingUrl || ""
+      }, { suppressAuth: true });
+    } catch (err) {
+      console.error("Failed to save ElavonSessions (payment continues):", err);
     }
 
     console.log("createTransaction success — session.id:", session.id);
-
-    return {
-      pluginTransactionId: session.id,
-      redirectUrl:         session.url
-    };
+    return { pluginTransactionId: session.id, redirectUrl: session.url };
 
   } catch (err) {
     console.error("createTransaction error:", err);
-    return { errorCode: "SESSION_CREATION_FAILED" };
+    return fail("SESSION_CREATION_FAILED");
   }
 };
- 
+
+// Refunds are not built yet. Refuse clearly so Wix does NOT mark the order
+// refunded; refund in the Elavon portal instead. (Returning {} — the old code —
+// counts as a successful refund in Wix's rules.)
 export const refundTransaction = async (options, context) => {
-  // Phase 1: manual refunds in Elavon dashboard
-  // Phase 2: implement POST /transactions (type: "refund")
-  return {};
+  console.warn("refundTransaction refused — refund in the Elavon portal. wixRefundId:", options?.wixRefundId);
+  return {
+    pluginRefundId: `refused-${options?.wixRefundId || Date.now()}`,
+    reasonCode:     3022,
+    errorCode:      "REFUND_NOT_SUPPORTED",
+    errorMessage:   "Refunds are not available here. Please refund this payment in the Elavon portal."
+  };
 };

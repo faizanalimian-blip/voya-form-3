@@ -103,6 +103,10 @@
 import { contacts } from 'wix-crm-backend';
 import { getSecret } from 'wix-secrets-backend';
 import wixData from 'wix-data';
+import { orderTransactions } from 'wix-ecom-backend';
+import { orders as eventOrders } from '@wix/events';
+import { auth } from '@wix/essentials';
+import { elevate } from 'wix-auth';
 
 // ─── Helper: Get OAuth2 access token ──────────────────────────────────────────
 async function getEparagonyToken() {
@@ -184,8 +188,12 @@ async function logReceiptEvent(entry) {
 // under two different order IDs, e.g. once as a classic Pricing Plans order
 // and once as the new eCommerce order Wix now also fires for it).
 // ─────────────────────────────────────────────────────────────────────────────
-async function alreadyIssued({ wixTxId, submissionId }) {
+async function alreadyIssued({ wixTxId, submissionId, paymentId }) {
   try {
+    if (paymentId) {
+      const byPay = await wixData.query('EparagonyReceipts').eq('paymentId', paymentId).find({ suppressAuth: true });
+      if (byPay.items.length > 0) return byPay.items[0];
+    }
     if (wixTxId) {
       const byTx = await wixData.query('EparagonyReceipts').eq('wixTxId', wixTxId).find({ suppressAuth: true });
       if (byTx.items.length > 0) return byTx.items[0];
@@ -282,7 +290,15 @@ async function releaseClaim(submissionId) {
 //                  total, payment option, ...) stored as payloadJson on every
 //                  row this function makes. Logging only — never used for logic.
 // ─────────────────────────────────────────────────────────────────────────────
-async function issueEparagonyReceipt({ wixTxId, itemName, amount, currency, contactId, orderType, submissionId, eventName, paymentStatus, audit }) {
+// DEC 2026 additions:
+//   paymentId → the Wix payment (transaction) id this money came in with — the
+//               same id our Elavon plugin stores as ElavonSessions.wixTxId
+//               (checked live 11 Dec on eCom and ticket orders). One payment =
+//               one receipt: it is locked as "receipt-pay:<paymentId>" next to
+//               the order lock, saved on the record, and used as eparagony's
+//               Idempotency-Key, so eparagony itself also refuses a repeat.
+//   vatRate   → eparagony VAT letter; default 'B' (8%) as before.
+async function issueEparagonyReceipt({ wixTxId, itemName, amount, currency, contactId, orderType, submissionId, eventName, paymentStatus, audit, paymentId = '', vatRate = 'B' }) {
   // One place that fills in the fields every row from this function shares,
   // including the payment context (Nov 2026: the old rows said "issued" with
   // no payment status at all, which is how receipts for unpaid bookings went
@@ -292,7 +308,7 @@ async function issueEparagonyReceipt({ wixTxId, itemName, amount, currency, cont
     orderId: audit?.orderId,
     wixTxId, contactId, itemName, amount, currency, submissionId, orderType,
     paymentStatus,
-    payloadJson: { orderType, ...(audit || {}) },
+    payloadJson: { orderType, paymentId, ...(audit || {}) },
     ...extra
   });
 
@@ -307,21 +323,28 @@ async function issueEparagonyReceipt({ wixTxId, itemName, amount, currency, cont
     return;
   }
 
+  // Order lock (as before) + payment lock (Dec 2026). Both must be won.
   const lockKey = submissionId || wixTxId;
+  const payLockKey = paymentId ? `receipt-pay:${paymentId}` : '';
 
   // ── Atomic duplicate guard (NEW — fixes the race condition confirmed live
   // this session) — claim the lock BEFORE doing anything else, including the
   // alreadyIssued() query below, so two near-simultaneous listeners for the
   // same submissionId can't both pass the check before either has written a
   // record. See claimSubmission() above for how/why this is atomic.
-  const wonClaim = await claimSubmission(lockKey);
+  const releaseClaims = async () => { await releaseClaim(lockKey); if (payLockKey) await releaseClaim(payLockKey); };
+  let wonClaim = await claimSubmission(lockKey);
+  if (wonClaim && payLockKey && !(await claimSubmission(payLockKey))) {
+    await releaseClaim(lockKey);   // same payment already receipted under another order id
+    wonClaim = false;
+  }
   if (!wonClaim) {
     // We lost the race — someone else (possibly milliseconds ago) already
     // claimed this submissionId. Look up the existing record for a richer
     // log line, but a miss here does NOT mean it's safe to proceed — the
     // other caller may still be mid-flight (e.g. waiting on eparagony's
     // response). The lock itself is the source of truth.
-    const existingRecord = await alreadyIssued({ wixTxId, submissionId });
+    const existingRecord = await alreadyIssued({ wixTxId, submissionId, paymentId });
     // paymentStatus on this row is now the ORDER's payment status like every
     // other row; the eparagony receipt status that used to be written here
     // (PENDING / CONFIRMED) is in the reason text and in payloadJson.
@@ -337,13 +360,13 @@ async function issueEparagonyReceipt({ wixTxId, itemName, amount, currency, cont
   // receipt for this wixTxId/submissionId already exists under a lock key
   // shape from before ReceiptLocks existed. Very unlikely to trigger
   // post-fix, but costs nothing to keep.
-  const existing = await alreadyIssued({ wixTxId, submissionId });
+  const existing = await alreadyIssued({ wixTxId, submissionId, paymentId });
   if (existing) {
     console.log('Receipt already issued for this purchase — skipping duplicate:', { wixTxId, submissionId, existingRecordId: existing._id });
     await logIssue('DUPLICATE',
       `already issued as EparagonyReceipts record ${existing._id} (status ${existing.status})`,
       { payloadJson: { orderType, ...(audit || {}), receiptStatus: existing.status } });
-    await releaseClaim(lockKey); // nothing new issued under this claim — free it for any legitimate retry
+    await releaseClaims(); // nothing new issued under this claim — free it for any legitimate retry
     return;
   }
 
@@ -361,7 +384,7 @@ async function issueEparagonyReceipt({ wixTxId, itemName, amount, currency, cont
   if (!email) {
     console.warn('No buyer email found — skipping eparagony receipt:', { wixTxId, contactId });
     await logIssue('ERROR', 'no email found for contact');
-    await releaseClaim(lockKey); // nothing issued — free the lock so a real retry can succeed later
+    await releaseClaims(); // nothing issued — free the lock so a real retry can succeed later
     return;
   }
 
@@ -369,7 +392,7 @@ async function issueEparagonyReceipt({ wixTxId, itemName, amount, currency, cont
   if (currency !== 'PLN') {
     console.warn('Non-PLN order — skipping eparagony receipt:', currency);
     await logIssue('SKIPPED', `non-PLN currency (${currency})`);
-    await releaseClaim(lockKey);
+    await releaseClaims();
     return;
   }
 
@@ -379,7 +402,7 @@ async function issueEparagonyReceipt({ wixTxId, itemName, amount, currency, cont
     const posId = await getSecret('eparagony_pos_id'); // "voyaplanetspzoo"
 
     // ── VAT rate: all Voya plans/classes use rate B (8%) per ekasaonline.pl dashboard ──
-    const VAT_RATE = 'B';
+    const VAT_RATE = vatRate || 'B';
 
     const receiptBody = {
       posId: posId,
@@ -424,7 +447,7 @@ async function issueEparagonyReceipt({ wixTxId, itemName, amount, currency, cont
       }
     };
 
-    const idempotencyKey = wixTxId; // reuse wixTxId — same order never double-fires
+    const idempotencyKey = paymentId || wixTxId; // one payment = one receipt, also at eparagony
 
     const receiptRes = await fetch('https://api.eparagony.pl/documents', {
       method: 'POST',
@@ -442,7 +465,7 @@ async function issueEparagonyReceipt({ wixTxId, itemName, amount, currency, cont
       const errText = await receiptRes.text();
       console.error('eparagony receipt creation failed:', receiptRes.status, errText);
       await logIssue('ERROR', `eparagony HTTP ${receiptRes.status}: ${errText.slice(0, 500)}`);
-      await releaseClaim(lockKey); // real failure — free the lock so a retry can succeed later
+      await releaseClaims(); // real failure — free the lock so a retry can succeed later
       return;
     }
 
@@ -458,6 +481,7 @@ async function issueEparagonyReceipt({ wixTxId, itemName, amount, currency, cont
       await wixData.save('EparagonyReceipts', {
         wixTxId:           wixTxId,
         submissionId:      submissionId || '',
+        paymentId:         paymentId || '',
         contactId:         contactId,   // reused later to send emails without re-lookup
         planName:          itemName,    // reused field name — holds plan OR class name
         orderType:         orderType,   // 'PLAN' | 'BOOKING' | 'ECOM_PLAN'
@@ -484,7 +508,7 @@ async function issueEparagonyReceipt({ wixTxId, itemName, amount, currency, cont
   } catch (err) {
     console.error('eparagony receipt issuance error:', err);
     await logIssue('ERROR', String(err?.message || err));
-    await releaseClaim(lockKey); // real failure — free the lock so a retry can succeed later
+    await releaseClaims(); // real failure — free the lock so a retry can succeed later
   }
 }
 
@@ -551,23 +575,23 @@ export async function wixPricingPlans_onOrderPurchased(event) {
     return;
   }
 
-  // CONFIRMED live (Sep 28, 2026 test order pull): order.formData.submissionId
-  // is the SAME value as catalogReference.options.planOptions.submissionId on
-  // the corresponding eCommerce order for this same purchase — this is the
-  // real shared key across both paths, not the order id (which differs
-  // between the two). Falls back to order._id for offline/admin orders,
-  // which have no formData at all.
-  await issueEparagonyReceipt({
-    wixTxId:      order._id,
-    itemName:     order.planName,
-    amount,
-    currency,
-    contactId:    order.buyer.contactId,
-    orderType:    'PLAN',
-    submissionId: order.formData?.submissionId || order._id,
-    eventName:    'wixPricingPlans_onOrderPurchased',
-    paymentStatus: order.lastPaymentStatus,
-    audit:        { orderId: order._id, source: 'classic-plan', planOrderTotal: amount, orderType: order.type }
+  // ── DEC 2026: this event no longer issues receipts (client review point 1) ──
+  // Every paid online plan purchase ALSO creates an eCommerce order, and the
+  // eCommerce listeners below receipt it. Both used to issue, and the shared
+  // key (formData.submissionId) is now empty on both sides, so the two locks
+  // never matched: 13 extra receipts / 3,136.25 PLN on 1–10 Dec, and more on
+  // 25–27 Nov. Checked on live data (11 Dec): every receipt from this event in
+  // that period had an eCommerce twin for the same buyer and amount, seconds
+  // apart — so stopping here loses no receipt. Plans added by hand in the
+  // dashboard (no eCommerce order) are not receipted, per the client's
+  // 19 Nov decision. The event is still logged so its arrival stays visible.
+  await logReceiptEvent({
+    eventName: 'wixPricingPlans_onOrderPurchased', outcome: 'SKIPPED',
+    reason: 'plan receipts are issued from the eCommerce order events (one receipt per payment)',
+    orderId: order._id, contactId: order.buyer?.contactId, itemName: order.planName,
+    amount, currency, paymentStatus: order.lastPaymentStatus,
+    submissionId: order.formData?.submissionId || '',
+    payloadJson: { orderId: order._id, source: 'classic-plan', onEcom: order.onEcom, orderType: order.type }
   });
 }
 
@@ -866,6 +890,30 @@ function ecomAudit(order) {
   };
 }
 
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DEC 2026: the Wix payment id of an eCommerce order — the
+// gatewayTransactionId of its approved payment. Checked live on 11 Dec: it is
+// exactly the wixTxId our Elavon plugin stores (4/4 orders). Used as the
+// one-payment-one-receipt key. Returns '' if it can't be read (the order lock
+// still applies, so a missing id never causes a duplicate on its own).
+// ─────────────────────────────────────────────────────────────────────────────
+async function ecomPaymentId(orderId) {
+  try {
+    /** @type {any} */
+    const list = elevate(orderTransactions.listTransactionsForSingleOrder);
+    const res = await list(orderId);
+    const payments = res?.orderTransactions?.payments || [];
+    const ok = payments.filter(p => p.regularPaymentDetails?.gatewayTransactionId &&
+      ['APPROVED', 'AUTHORIZED'].includes(p.regularPaymentDetails?.status || p.status));
+    const pick = ok[0] || payments.find(p => p.regularPaymentDetails?.gatewayTransactionId);
+    return pick?.regularPaymentDetails?.gatewayTransactionId || '';
+  } catch (err) {
+    console.error('ecomPaymentId failed (non-fatal, order lock still applies):', orderId, err?.message || err);
+    return '';
+  }
+}
+
 // What the order is made of, for the UNHANDLED rows (product names + the
 // item type / app id that decide how an order is classified).
 function describeLines(lines) {
@@ -971,6 +1019,7 @@ async function handleNonPlanOrder(order, eventName, paymentStatus) {
       contactId,
       orderType:    'PAYLINK',
       submissionId: order._id,
+      paymentId:    await ecomPaymentId(order._id),
       eventName,
       paymentStatus,
       audit
@@ -1000,6 +1049,7 @@ async function handleNonPlanOrder(order, eventName, paymentStatus) {
     currency,
     contactId,
     orderType:    'BOOKING',
+    paymentId:    await ecomPaymentId(order._id),
     eventName,
     paymentStatus,
     audit
@@ -1069,6 +1119,7 @@ async function handleApprovedOrderData(order, eventName) {
     contactId:    order.buyerInfo?.contactId,
     orderType:    'ECOM_PLAN',
     submissionId: planSubmissionId(planItems, order),
+    paymentId:    await ecomPaymentId(order._id),
     eventName,
     paymentStatus: order.paymentStatus,   // PAID here: gated above
     audit:        ecomAudit(order)
@@ -1115,6 +1166,7 @@ async function handlePaymentStatusOrderData(order, paymentStatus, eventName) {
     contactId:    order.buyerInfo?.contactId,
     orderType:    'ECOM_PLAN',
     submissionId: planSubmissionId(planItems, order),
+    paymentId:    await ecomPaymentId(order._id),
     eventName,
     paymentStatus,
     audit:        ecomAudit(order)
@@ -1144,3 +1196,101 @@ export async function wixEcom_onOrderPaymentStatusUpdated(event) {
 // code; if that ever changes, ReceiptEventLog would simply show new rows
 // tagged "(SDK)" again, which is easy to notice.
 // ─────────────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// DEC 2026 (client review point 2): Wix Events TICKET orders.
+// The birthday-party tickets are paid through our Elavon plugin (Wix Pay), so
+// no eCommerce order exists and nothing used to receipt them (12 paid ticket
+// orders, 29 Nov–10 Dec, no receipt — Bartosz rings those up himself).
+//
+// Both Wix Events order events are handled; whichever fires first issues, the
+// locks stop the second. The event payload has no payment id, so the full
+// order is read: its paymentDetails.transaction.transactionId is the same Wix
+// payment id our Elavon plugin stores (checked live on 11 Dec, 2/2 orders).
+//
+// TWO SWITCHES, both must be set before ticket receipts start:
+//   TICKET_VAT_RATE       eparagony letter: 'A' = 23%, 'B' = 8%.
+//                         WAITING for Bartosz to confirm the rate.
+//   TICKET_RECEIPTS_FROM  ISO date-time; only ticket orders created after it
+//                         get a receipt (set to the go-live moment, so no past
+//                         sale is ever receipted).
+// Until both are set, a paid ticket is logged as UNHANDLED (visible in
+// ReceiptEventLog) and no receipt is issued.
+// ─────────────────────────────────────────────────────────────────────────────
+const TICKET_VAT_RATE      = '';
+const TICKET_RECEIPTS_FROM = '';
+
+async function handleEventOrder(ev, eventName) {
+  const orderNumber = ev?.orderNumber;
+  const eventId     = ev?.eventId;
+  if (!orderNumber || !eventId) {
+    await logReceiptEvent({ eventName, outcome: 'ERROR', reason: 'no orderNumber/eventId on Wix Events order event' });
+    return;
+  }
+
+  /** @type {any} */
+  let order = null;
+  try {
+    /** @type {any} */
+    const getOrder = auth.elevate(eventOrders.getOrder);
+    const res = await getOrder({ eventId, orderNumber }, { fieldset: ['DETAILS', 'INVOICE'] });
+    order = res?.order || res;
+  } catch (err) {
+    await logReceiptEvent({ eventName, outcome: 'ERROR', orderId: orderNumber, reason: `could not read the ticket order: ${err?.message || err}` });
+    return;
+  }
+
+  const status    = order?.status || ev?.status || '';
+  const contactId = order?.contactId || ev?.contactId || '';
+  const grand     = order?.invoice?.grandTotal || order?.totalPrice || {};
+  const amountNum = parseFloat(grand.value ?? grand.amount);
+  const amount    = Number.isFinite(amountNum) ? amountNum.toFixed(2) : null;
+  const currency  = grand.currency || '';
+  const paymentId = order?.paymentDetails?.transaction?.transactionId || '';
+  const itemName  = (order?.invoice?.items || []).map(i => i?.name).filter(Boolean).join(', ') || 'Bilet / Event ticket';
+  const created   = new Date(order?.created || order?._createdDate || ev?.created || 0);
+  const audit     = { orderId: orderNumber, source: 'wix-events', eventId, status, paymentId, created: created.toISOString(), tickets: order?.ticketsQuantity };
+  const logBase   = { eventName, orderId: orderNumber, contactId, itemName, amount, currency, paymentStatus: status, payloadJson: audit };
+
+  if (status !== 'PAID') {
+    await logReceiptEvent({ ...logBase, outcome: 'SKIPPED', reason: `ticket order status=${status || 'unknown'} — receipts only for PAID` });
+    return;
+  }
+  if (!(amountNum > 0)) {
+    await logReceiptEvent({ ...logBase, outcome: 'SKIPPED', reason: `ticket order amount is ${amount} — no receipt` });
+    return;
+  }
+  if (!TICKET_RECEIPTS_FROM || !(created.getTime() >= new Date(TICKET_RECEIPTS_FROM).getTime())) {
+    await logReceiptEvent({ ...logBase, outcome: TICKET_RECEIPTS_FROM ? 'SKIPPED' : 'UNHANDLED',
+      reason: TICKET_RECEIPTS_FROM
+        ? `ticket sale from before ticket receipts started (${TICKET_RECEIPTS_FROM}) — never receipted automatically`
+        : 'ticket receipts not switched on yet (TICKET_RECEIPTS_FROM empty) — no receipt issued' });
+    return;
+  }
+  if (!TICKET_VAT_RATE) {
+    await logReceiptEvent({ ...logBase, outcome: 'UNHANDLED', reason: 'ticket VAT rate not confirmed yet (TICKET_VAT_RATE empty) — no receipt issued' });
+    return;
+  }
+
+  await issueEparagonyReceipt({
+    wixTxId:      orderNumber,
+    itemName,
+    amount,
+    currency,
+    contactId,
+    orderType:    'EVENT',
+    submissionId: `event-order:${orderNumber}`,
+    paymentId,
+    vatRate:      TICKET_VAT_RATE,
+    eventName,
+    paymentStatus: status,
+    audit
+  });
+}
+
+export async function wixEvents_onOrderConfirmed(event) {
+  await handleEventOrder(event?.data || event, 'wixEvents_onOrderConfirmed');
+}
+
+export async function wixEvents_onOrderUpdated(event) {
+  await handleEventOrder(event?.data || event, 'wixEvents_onOrderUpdated');
+}

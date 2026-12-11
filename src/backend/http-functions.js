@@ -6,19 +6,18 @@
 //          server-to-server Elavon notification webhook (BLIK fix).
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { ok, serverError, response, badRequest } from "wix-http-functions";
-import wixPaymentProviderBackend from "wix-payment-provider-backend";
+import { ok, response, badRequest } from "wix-http-functions";
+import {
+  loadCredentials, getSessionRecord, patchSessionRecord, checkPaymentSession,
+  checkTransactionHref, isElavonUrl, finalOutcome, submitFinal, submitPending,
+  approveIfPaid, REASON
+} from 'backend/elavonCore';
 import wixData from 'wix-data';
 import { getSecret } from 'wix-secrets-backend';
 import { createHmac } from "crypto";  // Note: Wix Velo supports Node's crypto module
 import { triggeredEmails } from "wix-crm-backend";
 import { elevate } from "wix-auth";
 
-// ─── Fallback redirect URLs (used if ElavonSessions lookup fails) ─────────────
-const FALLBACK_SUCCESS = "https://www.voyaform.com/thank-you-page";
-const FALLBACK_ERROR   = "https://www.voyaform.com/pricing";
-const FALLBACK_CANCEL  = "https://www.voyaform.com/pricing";
-// ─────────────────────────────────────────────────────────────────────────────
 
 // ─── Email template IDs (set up in Wix Triggered Emails dashboard) ────────────
 const CUSTOMER_EMAIL_TEMPLATE_ID = 'customer';
@@ -193,60 +192,99 @@ export async function post_eparagonyWebhook(request) {
   }
 }
 
-// ─── Helper: Load Elavon credentials from Secrets Manager ────────────────────
-async function loadCredentials() {
-  const [baseUrl, username, secret] = await Promise.all([
-    getSecret("elavon_base_url"),
-    getSecret("elavon_username"),
-    getSecret("elavon_secret")
-  ]);
-  return { baseUrl, username, secret };
-}
+// ─────────────────────────────────────────────────────────────────────────────
+// ELAVON PAYMENT ENDPOINTS (rewritten Dec 2026 — client review points 3, 4, 5, 6)
+// All payment checks live in elavonCore.js; these endpoints only route.
+//   get_elavonReturn       buyer comes back from the Elavon payment page
+//   get_elavonCancel       buyer pressed cancel on the Elavon payment page
+//   get_elavonStatus       polled by the "payment being confirmed" page
+//   post_elavonNotification Elavon's server-to-server webhook
+// ─────────────────────────────────────────────────────────────────────────────
 
-// ─── Helper: Basic Auth header ────────────────────────────────────────────────
-function makeHeaders(username, secret) {
-  const encoded = Buffer.from(`${username}:${secret}`).toString("base64");
-  return {
-    "Authorization": `Basic ${encoded}`,
-    "Content-Type":  "application/json",
-    "Accept":        "application/json;charset=UTF-8"
-  };
-}
+// ─── Fallback redirect URLs (used if the ElavonSessions record is missing) ────
+const FALLBACK_SUCCESS = "https://www.voyaform.com/thank-you-page";
+const FALLBACK_ERROR   = "https://www.voyaform.com/pricing";
+const FALLBACK_CANCEL  = "https://www.voyaform.com/pricing";
 
-// ─── Helper: 302 redirect response ───────────────────────────────────────────
+const ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/;   // Wix transaction ids and Elavon session ids
+
 function redirectTo(url) {
-  return response({ status: 302, headers: { "Location": url } });
+  return response({ status: 302, headers: { "Location": url, "Cache-Control": "no-store" } });
 }
 
-// ─── Retrieve full session record from ElavonSessions ────────────────────────
-async function getSessionRecord(wixTxId) {
-  try {
-    const result = await wixData.query("ElavonSessions")
-      .eq("wixTxId", wixTxId)
-      .find();
-
-    if (result.items.length > 0) {
-      console.log("ElavonSessions found for wixTxId:", wixTxId);
-      return result.items[0];
-    }
-
-    console.warn("ElavonSessions: no record found for wixTxId:", wixTxId);
-    return null;
-
-  } catch (err) {
-    console.error("ElavonSessions lookup failed:", err);
-    return null;
-  }
+function jsonResponse(status, obj) {
+  return response({ status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" }, body: JSON.stringify(obj) });
 }
 
-// ─── Extract redirect URLs from session record with fallbacks ─────────────────
-function getUrls(sessionRecord) {
+function getUrls(record) {
   return {
-    successUrl: sessionRecord?.successUrl || FALLBACK_SUCCESS,
-    errorUrl:   sessionRecord?.errorUrl   || FALLBACK_ERROR,
-    cancelUrl:  sessionRecord?.cancelUrl  || FALLBACK_CANCEL,
-    pendingUrl: sessionRecord?.pendingUrl || FALLBACK_SUCCESS
+    successUrl: record?.successUrl || FALLBACK_SUCCESS,
+    errorUrl:   record?.errorUrl   || FALLBACK_ERROR,
+    cancelUrl:  record?.cancelUrl  || FALLBACK_CANCEL,
+    pendingUrl: record?.pendingUrl || FALLBACK_SUCCESS
   };
+}
+
+// Where to send a buyer whose payment already has a final outcome in Wix.
+function urlForOutcome(outcome, urls) {
+  if (outcome === 'APPROVED') return urls.successUrl;
+  if (outcome === 'CANCELED') return urls.cancelUrl;
+  return urls.errorUrl;
+}
+
+// ─── "Payment being confirmed" page (point 3c) ───────────────────────────────
+// Shown instead of a silent redirect while Elavon still says pending (BLIK
+// waiting for the bank app). It asks our own get_elavonStatus every 3 s, which
+// re-checks Elavon and approves the order the moment the bank confirms, then
+// sends the buyer to the Wix thank-you page. Plain HTML from this backend
+// file: no site page is changed.
+function pendingPage(wixTxId, sessionId) {
+  const statusUrl = `/_functions/elavonStatus?wixTx=${encodeURIComponent(wixTxId)}` +
+    (sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : '');
+  const html = `<!DOCTYPE html>
+<html lang="pl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>VOYAFORM</title>
+<style>
+ body{margin:0;font-family:Helvetica,Arial,sans-serif;background:#f7f5f2;color:#222;display:flex;min-height:100vh;align-items:center;justify-content:center}
+ .box{max-width:440px;padding:32px 24px;text-align:center}
+ .spin{width:36px;height:36px;margin:0 auto 24px;border:3px solid #ddd;border-top-color:#222;border-radius:50%;animation:s 1s linear infinite}
+ @keyframes s{to{transform:rotate(360deg)}}
+ h1{font-size:20px;font-weight:600;margin:0 0 12px} p{font-size:15px;line-height:1.5;margin:0 0 10px}
+ .en{color:#666} .warn{font-weight:600} a.btn{display:inline-block;margin-top:16px;padding:12px 24px;background:#222;color:#fff;text-decoration:none;border-radius:4px}
+ .hide{display:none}
+</style></head><body><div class="box">
+ <div id="wait">
+  <div class="spin"></div>
+  <h1>Potwierdzamy Twoją płatność</h1>
+  <p>Może to potrwać kilka minut (np. przy BLIK). Nie zamykaj tej strony.</p>
+  <p class="warn">Nie płać ponownie.</p>
+  <p class="en">We are confirming your payment. This can take a few minutes (e.g. BLIK). Please keep this page open and do not pay again.</p>
+ </div>
+ <div id="late" class="hide">
+  <h1>Bank jeszcze nie potwierdził płatności</h1>
+  <p>Jeśli zapłaciłeś/aś, płatność zostanie potwierdzona automatycznie i otrzymasz e-mail. <b>Nie płać ponownie.</b></p>
+  <p class="en">Your bank has not confirmed the payment yet. If you paid, it will be confirmed automatically and you will get an email. Please do not pay again.</p>
+  <a class="btn" id="go" href="#">Dalej / Continue</a>
+ </div>
+</div>
+<script>
+(function(){
+ var statusUrl=${JSON.stringify(statusUrl)}, tries=0, MAX=60;
+ function late(next){document.getElementById('wait').className='hide';document.getElementById('late').className='';if(next){document.getElementById('go').href=next;}}
+ function tick(){
+  tries++;
+  fetch(statusUrl,{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+   if(d && d.next && (d.state==='APPROVED'||d.state==='DECLINED'||d.state==='CANCELED'||d.state==='ERROR')){window.location.replace(d.next);return;}
+   if(tries>=MAX){late(d && d.pendingUrl);return;}
+   setTimeout(tick,3000);
+  }).catch(function(){ if(tries>=MAX){late();} else {setTimeout(tick,5000);} });
+ }
+ setTimeout(tick,2000);
+})();
+</script></body></html>`;
+  return response({ status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" }, body: html });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -254,323 +292,267 @@ function getUrls(sessionRecord) {
 // URL: /_functions/elavonReturn?wixTx=...&sessionId=...
 // ─────────────────────────────────────────────────────────────────────────────
 export async function get_elavonReturn(request) {
-  const wixTxId   = request.query.wixTx;
-  const sessionId = request.query.sessionId;
+  const t0 = Date.now();
+  const wixTxId = request.query.wixTx;
+  console.log("elavonReturn hit — wixTx:", wixTxId, "sessionId:", request.query.sessionId);
 
-  console.log("elavonReturn hit — wixTx:", wixTxId, "sessionId:", sessionId);
-
-  if (!wixTxId) {
-    console.error("elavonReturn: missing wixTx");
-    return serverError();
+  if (!wixTxId || !ID_PATTERN.test(wixTxId)) {
+    console.error("elavonReturn: missing or invalid wixTx");
+    return redirectTo(FALLBACK_ERROR);
   }
 
-  // ── Get session record + URLs ─────────────────────────────────────────────
-  const sessionRecord = await getSessionRecord(wixTxId);
-  const urls          = getUrls(sessionRecord);
+  const [record, creds] = await Promise.all([getSessionRecord(wixTxId), loadCredentials()]);
+  const urls = getUrls(record);
+  const tRecord = Date.now() - t0;
 
-  // ── Idempotency check — already processed ────────────────────────────────
-  if (sessionRecord && sessionRecord.processed) {
-    console.log("elavonReturn: already processed — skipping submitEvent");
-    return redirectTo(urls.successUrl);
+  // Already decided (by the webhook, the poll or an earlier return)?
+  const already = await finalOutcome(wixTxId, record);
+  if (already) {
+    console.log("elavonReturn: already final —", already);
+    return redirectTo(urlForOutcome(already, urls));
   }
+
+  const qSession = ID_PATTERN.test(request.query.sessionId || '') ? request.query.sessionId : '';
+  const sessionId = qSession || record?.elavonSessionId || '';
+  const log = (state, extra = {}) => patchSessionRecord(wixTxId, {
+    lastReturnAt: new Date().toISOString(), lastReturnState: state,
+    lastReturnMs: Date.now() - t0, lastReturnTimings: JSON.stringify({ recordAndSecretsMs: tRecord, ...extra })
+  });
 
   if (!sessionId) {
-    console.error("elavonReturn: missing sessionId");
-    await wixPaymentProviderBackend.submitEvent({
-      event: {
-        transaction: {
-          wixTransactionId:    wixTxId,
-          pluginTransactionId: "unknown",
-          reasonCode:          2001,
-          errorCode:           "SESSION_NOT_FOUND",
-          errorMessage:        "No session ID from Elavon"
-        }
-      }
-    });
-    return redirectTo(urls.errorUrl);
+    // Can't check anything. Report nothing to Wix (a wrong "failed" could
+    // block a real payment the webhook confirms later); the status page keeps
+    // checking via the stored session id, if one appears.
+    console.error("elavonReturn: no sessionId in URL or record — cannot verify");
+    await log('NO_SESSION_ID');
+    return pendingPage(wixTxId, '');
   }
 
   try {
-    const { baseUrl, username, secret } = await loadCredentials();
-    const headers = makeHeaders(username, secret);
+    const tCheck = Date.now();
+    const check = await checkPaymentSession({ creds, sessionId, expectedWixTxId: wixTxId });
+    const checkMs = Date.now() - tCheck;
+    console.log("elavonReturn: state", check.state, check.reason || '', "tx.state:", check.tx?.state);
 
-    // ── CALL 3: Get payment session ───────────────────────────────────────
-    const sessionRes = await fetch(
-      `${baseUrl}/payment-sessions/${sessionId}`,
-      { method: "GET", headers }
-    );
-
-    if (!sessionRes.ok) {
-      console.error("GET /payment-sessions failed:", sessionRes.status);
-      return redirectTo(urls.errorUrl);
-    }
-
-    /** @type {any} */
-    const session = await sessionRes.json();
-    console.log("session.transaction:", session.transaction);
-
-    if (!session.transaction) {
-      console.warn("elavonReturn: no transaction on session");
-      await wixPaymentProviderBackend.submitEvent({
-        event: {
-          transaction: {
-            wixTransactionId:    wixTxId,
-            pluginTransactionId: session.id,
-            reasonCode:          2001,
-            errorCode:           "NO_TRANSACTION",
-            errorMessage:        "Buyer did not complete payment"
-          }
-        }
-      });
-      return redirectTo(urls.errorUrl);
-    }
-
-    // ── CALL 4: Get real transaction status ───────────────────────────────
-    const txRes = await fetch(session.transaction, {
-      method:  "GET",
-      headers: headers
-    });
-
-    if (!txRes.ok) {
-      console.error("GET /transactions failed:", txRes.status);
-      return redirectTo(urls.errorUrl);
-    }
-
-    /** @type {any} */
-    const tx = await txRes.json();
-    console.log("tx.state:", tx.state, "tx.isAuthorized:", tx.isAuthorized);
-
-    if (tx.isAuthorized && ["authorized", "captured", "settled"].includes(tx.state)) {
-
-      // ✅ APPROVED
-      console.log("elavonReturn: APPROVED");
-      await wixPaymentProviderBackend.submitEvent({
-        event: {
-          transaction: {
-            wixTransactionId:    wixTxId,
-            pluginTransactionId: tx.id
-          }
-        }
-      });
-
-      // Mark as processed — prevents duplicate submitEvent
-      if (sessionRecord) {
-        try {
-          await wixData.update("ElavonSessions", {
-            ...sessionRecord,
-            processed: true
-          });
-        } catch (err) {
-          console.error("Failed to mark session as processed:", err);
-        }
-      }
-
+    if (check.state === 'APPROVED') {
+      const tSubmit = Date.now();
+      await submitFinal({ wixTxId, outcome: 'APPROVED', pluginTransactionId: check.tx.id, via: 'return' });
+      await log('APPROVED', { elavonChecksMs: checkMs, submitMs: Date.now() - tSubmit });
       return redirectTo(urls.successUrl);
-
-    } else if (tx.state === "authorizationPending") {
-
-      // ⏳ PENDING
-      console.log("elavonReturn: PENDING");
-      await wixPaymentProviderBackend.submitEvent({
-        event: {
-          transaction: {
-            wixTransactionId:    wixTxId,
-            pluginTransactionId: tx.id,
-            reasonCode:          5005
-          }
-        }
-      });
-      return redirectTo(urls.pendingUrl);
-
-    } else {
-
-      // ❌ DECLINED
-      console.log("elavonReturn: DECLINED — state:", tx.state);
-      await wixPaymentProviderBackend.submitEvent({
-        event: {
-          transaction: {
-            wixTransactionId:    wixTxId,
-            pluginTransactionId: tx.id,
-            reasonCode:          2001,
-            errorCode:           tx.failures?.[0]?.code        || "DECLINED",
-            errorMessage:        tx.failures?.[0]?.description || "Payment declined"
-          }
-        }
-      });
-      return redirectTo(urls.errorUrl);
-
     }
+
+    if (check.state === 'PENDING' || check.state === 'NO_TRANSACTION' || check.state === 'OTHER') {
+      // BLIK waiting for the bank app, or the session has no payment yet (seen
+      // on 10.12 in the Fit by Wix app). Never report "failed" here: show the
+      // waiting page, which approves the order as soon as Elavon confirms.
+      if (check.state === 'PENDING') {
+        await submitPending({ wixTxId, pluginTransactionId: check.tx.id, record });
+      }
+      await log(check.state, { elavonChecksMs: checkMs });
+      return pendingPage(wixTxId, sessionId);
+    }
+
+    if (check.state === 'DECLINED') {
+      await submitFinal({
+        wixTxId, outcome: 'DECLINED', pluginTransactionId: check.tx.id, via: 'return',
+        reasonCode: REASON.DECLINED,
+        errorCode: check.tx.failures?.[0]?.code || 'DECLINED',
+        errorMessage: check.tx.failures?.[0]?.description || 'Payment declined'
+      });
+      await log('DECLINED', { elavonChecksMs: checkMs });
+      return redirectTo(urls.errorUrl);
+    }
+
+    // MISMATCH / NOT_OURS / BAD_INPUT: someone is using a session that does not
+    // belong to this payment, or the amount differs. Never approve; tell no one
+    // "paid". The buyer goes back to the error page.
+    console.error("elavonReturn: REFUSED —", check.state, check.reason);
+    await log(`REFUSED_${check.state}`, { reason: check.reason });
+    return redirectTo(urls.errorUrl);
 
   } catch (err) {
-    console.error("get_elavonReturn unhandled error:", err);
-    return redirectTo(urls.errorUrl);
+    console.error("get_elavonReturn error:", err);
+    await log('ERROR', { error: String(err?.message || err).slice(0, 200) });
+    // Unknown state: the waiting page keeps checking instead of failing the order.
+    return pendingPage(wixTxId, sessionId);
   }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ENDPOINT 2: get_elavonCancel
 // URL: /_functions/elavonCancel?wixTx=...
+// Before reporting "buyer cancelled", checks Elavon: if the payment actually
+// went through (or is pending), it is approved / waited for instead.
 // ─────────────────────────────────────────────────────────────────────────────
 export async function get_elavonCancel(request) {
-  const wixTxId   = request.query.wixTx;
-  const sessionId = request.query.sessionId || "canceled";
-
+  const wixTxId = request.query.wixTx;
   console.log("elavonCancel hit — wixTx:", wixTxId);
 
-  if (!wixTxId) {
-    console.error("elavonCancel: missing wixTx");
-    return serverError();
+  if (!wixTxId || !ID_PATTERN.test(wixTxId)) {
+    console.error("elavonCancel: missing or invalid wixTx");
+    return redirectTo(FALLBACK_CANCEL);
   }
 
-  const sessionRecord = await getSessionRecord(wixTxId);
-  const urls          = getUrls(sessionRecord);
+  const record = await getSessionRecord(wixTxId);
+  const urls   = getUrls(record);
+
+  const already = await finalOutcome(wixTxId, record);
+  if (already) return redirectTo(urlForOutcome(already, urls));
+
+  const qSession  = ID_PATTERN.test(request.query.sessionId || '') ? request.query.sessionId : '';
+  const sessionId = qSession || record?.elavonSessionId || '';
+  let state = 'NOT_CHECKED';
 
   try {
-    await wixPaymentProviderBackend.submitEvent({
-      event: {
-        transaction: {
-          wixTransactionId:    wixTxId,
-          pluginTransactionId: sessionId,
-          reasonCode:          3030
-        }
+    if (sessionId) {
+      const creds = await loadCredentials();
+      const check = await checkPaymentSession({ creds, sessionId, expectedWixTxId: wixTxId });
+      state = check.state;
+      if (check.state === 'APPROVED') {
+        await approveIfPaid(check, 'cancel-page');
+        await patchSessionRecord(wixTxId, { cancelHitAt: new Date().toISOString(), cancelState: state });
+        return redirectTo(urls.successUrl);
       }
-    });
-    return redirectTo(urls.cancelUrl);
+      if (check.state === 'PENDING') {
+        await patchSessionRecord(wixTxId, { cancelHitAt: new Date().toISOString(), cancelState: state });
+        return pendingPage(wixTxId, sessionId);
+      }
+    }
 
+    await submitFinal({
+      wixTxId, outcome: 'CANCELED', pluginTransactionId: sessionId || 'canceled', via: 'cancel',
+      reasonCode: REASON.BUYER_CANCELED, errorCode: 'BUYER_CANCELED', errorMessage: 'Buyer cancelled on the Elavon page'
+    });
   } catch (err) {
     console.error("get_elavonCancel error:", err);
-    return redirectTo(urls.cancelUrl);
+    state = `ERROR: ${String(err?.message || err).slice(0, 150)}`;
+  }
+
+  await patchSessionRecord(wixTxId, { cancelHitAt: new Date().toISOString(), cancelState: state });
+  return redirectTo(urls.cancelUrl);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ENDPOINT 3: get_elavonStatus   (used only by the waiting page above)
+// URL: /_functions/elavonStatus?wixTx=...&sessionId=...
+// Re-checks Elavon; approves (or reports a decline) once. Returns
+// { state, next, pendingUrl }. Only ever reveals our own Wix redirect URLs.
+// ─────────────────────────────────────────────────────────────────────────────
+export async function get_elavonStatus(request) {
+  const wixTxId = request.query.wixTx;
+  if (!wixTxId || !ID_PATTERN.test(wixTxId)) return jsonResponse(400, { state: 'BAD_INPUT' });
+
+  const record = await getSessionRecord(wixTxId);
+  if (!record) return jsonResponse(404, { state: 'UNKNOWN' });
+  const urls = getUrls(record);
+
+  const already = await finalOutcome(wixTxId, record);
+  if (already) return jsonResponse(200, { state: already, next: urlForOutcome(already, urls) });
+
+  const qSession  = ID_PATTERN.test(request.query.sessionId || '') ? request.query.sessionId : '';
+  const sessionId = qSession || record.elavonSessionId || '';
+  if (!sessionId) return jsonResponse(200, { state: 'PENDING', pendingUrl: urls.pendingUrl });
+
+  try {
+    const creds = await loadCredentials();
+    const check = await checkPaymentSession({ creds, sessionId, expectedWixTxId: wixTxId });
+
+    if (check.state === 'APPROVED') {
+      await approveIfPaid(check, 'status-page');
+      return jsonResponse(200, { state: 'APPROVED', next: urls.successUrl });
+    }
+    if (check.state === 'DECLINED') {
+      await submitFinal({
+        wixTxId, outcome: 'DECLINED', pluginTransactionId: check.tx.id, via: 'status-page',
+        reasonCode: REASON.DECLINED,
+        errorCode: check.tx.failures?.[0]?.code || 'DECLINED',
+        errorMessage: check.tx.failures?.[0]?.description || 'Payment declined'
+      });
+      return jsonResponse(200, { state: 'DECLINED', next: urls.errorUrl });
+    }
+    if (check.state === 'MISMATCH' || check.state === 'NOT_OURS' || check.state === 'BAD_INPUT') {
+      return jsonResponse(200, { state: 'ERROR', next: urls.errorUrl });
+    }
+    return jsonResponse(200, { state: 'PENDING', pendingUrl: urls.pendingUrl });
+  } catch (err) {
+    console.error("get_elavonStatus error:", err);
+    return jsonResponse(200, { state: 'PENDING', pendingUrl: urls.pendingUrl });
   }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ENDPOINT 3: post_elavonNotification
+// ENDPOINT 4: post_elavonNotification
 // URL: https://www.voyaform.com/_functions/elavonNotification
-// WHEN: Elavon calls this DIRECTLY, server-to-server — independent of the
-// buyer's browser. This is the fix for async payment methods like BLIK,
-// where the buyer confirms in their banking app and may never actually
-// return to our returnUrl, meaning get_elavonReturn() above would never fire
-// and the order would stay stuck as "pending" in Wix forever even though
-// Elavon has already settled the payment.
+// Elavon calls this server-to-server when a payment changes. The notification
+// only says WHICH resource changed; we re-read it from Elavon ourselves (only
+// on Elavon's own host) and approve only if Elavon says approved.
 //
-// SETUP REQUIRED (one-time, done by the merchant — not in our code):
-//   Bartosz must log into the Elavon merchant Back Office and set the
-//   Notification Webhook URL to:
-//     https://www.voyaform.com/_functions/elavonNotification
-//
-// SECURITY MODEL:
-//   We never trust the incoming payload directly. It only tells us WHICH
-//   transaction to check — we then independently re-fetch that transaction
-//   from Elavon using our own authenticated credentials before doing
-//   anything, exactly like get_elavonReturn already does. A forged/garbage
-//   POST to this endpoint cannot approve a payment by itself.
-//
-// IDEMPOTENCY:
-//   Reuses the same ElavonSessions.processed flag as get_elavonReturn — so
-//   if both the browser redirect AND this webhook fire for the same
-//   transaction, only the first one to arrive actually does anything.
+// Dec 2026 fixes:
+//   - handles "paymentSession" notifications (they carry our reference) and
+//     "transaction" notifications via the transaction's payment session
+//     (before, only transactions were read and they never had our reference,
+//     so this webhook never confirmed anything — client review point 3a)
+//   - always answers 201, which Elavon expects (it retries anything else and
+//     after 4 failed tries switches the webhook off)
+//   - never calls a URL outside Elavon's host with our login
+//   - approvals only; declines are reported by the return page
+//   - every call is logged to ElavonPollLog (source "webhook"), so it is
+//     visible whether Elavon is actually calling us
 // ─────────────────────────────────────────────────────────────────────────────
+const CREATED = () => response({ status: 201, headers: { "Content-Type": "application/json" }, body: "{}" });
+
 export async function post_elavonNotification(request) {
+  const receivedAt = new Date();
+  let notification = {};
+  const result = { outcome: 'IGNORED', reason: '' };
+
   try {
-    /** @type {any} */
-    const notification = await request.body.json();
+    notification = await request.body.json();
+    const n = /** @type {any} */ (notification);
+    console.log("elavonNotification received:", { eventType: n.eventType, resourceType: n.resourceType, resource: n.resource });
 
-    console.log("elavonNotification received:", {
-      eventType: notification.eventType,
-      resourceType: notification.resourceType,
-      resource: notification.resource
-    });
-
-    // Only interested in sale outcome events — ignore refunds, voids, etc.
-    const RELEVANT_EVENTS = ["saleAuthorized", "saleCaptured", "saleSettled", "saleDeclined"];
-    if (!RELEVANT_EVENTS.includes(notification.eventType)) {
-      console.log("elavonNotification: ignoring event type", notification.eventType);
-      return ok();
-    }
-
-    if (notification.resourceType !== "transaction" || !notification.resource) {
-      console.warn("elavonNotification: no transaction resource on this notification — skipping");
-      return ok();
-    }
-
-    const { username, secret } = await loadCredentials();
-    const headers = makeHeaders(username, secret);
-
-    // ── Independently re-fetch the real transaction — never trust the payload ──
-    const txRes = await fetch(notification.resource, { method: "GET", headers });
-
-    if (!txRes.ok) {
-      console.error("elavonNotification: failed to fetch transaction:", txRes.status);
-      return ok(); // acknowledge receipt so Elavon doesn't keep retrying a dead link
-    }
-
-    /** @type {any} */
-    const tx = await txRes.json();
-    const wixTxId = tx.customReference; // we set this to wixTxId in createTransaction()
-
-    if (!wixTxId) {
-      console.warn("elavonNotification: transaction has no customReference — cannot match to an order");
-      return ok();
-    }
-
-    console.log("elavonNotification: matched wixTxId:", wixTxId, "tx.state:", tx.state, "tx.isAuthorized:", tx.isAuthorized);
-
-    // ── Idempotency check — skip if get_elavonReturn (or an earlier webhook) already handled this ──
-    const sessionRecord = await getSessionRecord(wixTxId);
-    if (sessionRecord && sessionRecord.processed) {
-      console.log("elavonNotification: already processed via another path — skipping:", wixTxId);
-      return ok();
-    }
-
-    // ── Map Elavon state → submitEvent, same logic as get_elavonReturn ─────────
-    if (tx.isAuthorized && ["authorized", "captured", "settled"].includes(tx.state)) {
-
-      console.log("elavonNotification: APPROVED —", wixTxId);
-      await wixPaymentProviderBackend.submitEvent({
-        event: {
-          transaction: {
-            wixTransactionId:    wixTxId,
-            pluginTransactionId: tx.id
-          }
+    const creds = await loadCredentials();
+    if (!n.resource || !isElavonUrl(n.resource, creds.baseUrl)) {
+      result.outcome = 'REFUSED';
+      result.reason = 'resource is not an Elavon URL';
+    } else if (n.resourceType === 'paymentSession' || n.resourceType === 'transaction') {
+      const check = n.resourceType === 'paymentSession'
+        ? await checkPaymentSession({ creds, sessionHref: n.resource })
+        : await checkTransactionHref({ creds, transactionHref: n.resource });
+      result.wixTxId = check.wixTxId || '';
+      result.outcome = await approveIfPaid(check, 'webhook');
+      if (result.outcome === 'ALREADY_PROCESSED') {
+        const prior = await finalOutcome(check.wixTxId, null);
+        if (prior && prior !== 'APPROVED') {
+          // Elavon says paid but Wix was already told declined/cancelled:
+          // needs a person (refund in Elavon, or mark the order paid in Wix).
+          result.outcome = 'PAID_BUT_WIX_SAYS_' + prior;
         }
-      });
-
-    } else if (tx.state === "declined") {
-
-      console.log("elavonNotification: DECLINED —", wixTxId);
-      await wixPaymentProviderBackend.submitEvent({
-        event: {
-          transaction: {
-            wixTransactionId:    wixTxId,
-            pluginTransactionId: tx.id,
-            reasonCode:          2001,
-            errorCode:           tx.failures?.[0]?.code        || "DECLINED",
-            errorMessage:        tx.failures?.[0]?.description || "Payment declined"
-          }
-        }
-      });
-
-    } else {
-      console.log("elavonNotification: transaction not yet in a final state — no action:", tx.state);
-      return ok();
-    }
-
-    // ── Mark as processed — no browser redirect needed, this is a server webhook ──
-    if (sessionRecord) {
-      try {
-        await wixData.update("ElavonSessions", {
-          ...sessionRecord,
-          processed: true
-        });
-      } catch (err) {
-        console.error("elavonNotification: failed to mark session as processed:", err);
       }
+      result.reason = check.reason || '';
     }
-
-    return ok();
-
   } catch (err) {
-    console.error("post_elavonNotification unhandled error:", err);
-    return ok(); // acknowledge receipt regardless, so Elavon doesn't retry indefinitely on our bugs
+    console.error("post_elavonNotification error:", err);
+    result.outcome = 'ERROR';
+    result.reason = String(err?.message || err).slice(0, 300);
   }
+
+  try {
+    const n = /** @type {any} */ (notification);
+    await wixData.insert("ElavonPollLog", {
+      source:              'webhook',
+      runAt:               receivedAt.toISOString(),
+      sinceTimestamp:      '',
+      notificationsFound:  1,
+      transactionsChecked: 1,
+      processedCount:      result.outcome === 'APPROVED' ? 1 : 0,
+      resultsJson:         JSON.stringify([{ notificationId: n.id, eventType: n.eventType, resourceType: n.resourceType, ...result }]),
+      errorsJson:          '[]',
+      hadErrors:           result.outcome === 'ERROR' || result.outcome.startsWith('PAID_BUT')
+    }, { suppressAuth: true });
+  } catch (err) {
+    console.error("elavonNotification: log write failed (non-fatal):", err);
+  }
+
+  return CREATED();
 }

@@ -51,6 +51,7 @@
 
 import wixData from 'wix-data';
 import { orders } from '@wix/ecom';           // already a dependency in package.json
+import { orders as eventOrders } from '@wix/events';   // already used by birthdayTickets.web.js
 import { triggeredEmails } from 'wix-crm-backend';
 import { elevate } from 'wix-auth';           // same import http-functions.js already uses
 // NOTE: wix-auth's elevate() is used for BOTH the Orders search (an SDK call) and
@@ -85,8 +86,6 @@ const FAILURE_EMAIL_COOLDOWN_HOURS = 24;   // "the check itself could not run" e
 // Add more contact ids here to alert more people.
 const ALERT_EMAIL_TEMPLATE_ID = 'receiptalert';
 // studio (hello@voyaform.com) + dev (faizanalimian@gmail.com, verified in the CRM).
-// TODO: add the contact id of usamamehmood443@gmail.com once that contact exists
-// in the CRM (there was none when this was written).
 const ALERT_CONTACT_IDS = [
   '8940063e-cc85-4fb6-b49b-69e72fd644d4',
   'f3e7d9b7-9495-4d89-9f94-9bef3f170289'
@@ -110,8 +109,27 @@ const TYPE_LABEL = {
   RECEIPT_NOT_PAID:  'Receipt, but not paid',
   RECEIPT_REFUNDED:  'Receipt, order refunded',
   AMOUNT_MISMATCH:   'Receipt amount differs',
-  DUPLICATE_RECEIPT: 'More than one receipt'
+  DUPLICATE_RECEIPT: 'More than one receipt',
+  DUPLICATE_PAYMENT: 'Two receipts for one payment',
+  DUPLICATE_SUSPECT: 'Possible double receipt (same buyer, same amount, minutes apart)'
 };
+
+// ─── Dec 2026 additions (client review point 6) ──────────────────────────────
+// Why December's 13 double receipts were never reported: the duplicate check
+// only looked for two receipts under the SAME order key, but each double had
+// one receipt under the classic plan order id and one under the eCommerce
+// order id. The live log shows 100 RECON_RUN rows in December, all
+// "0 open problem(s)". New checks, on the receipts themselves:
+//   DUPLICATE_PAYMENT  two receipts with the same Wix payment id
+//   DUPLICATE_SUSPECT  same buyer + same amount within SUSPECT_WINDOW_MINUTES
+//                      (also catches a buyer who really paid twice, e.g. BLIK
+//                      on 7 Dec — worth a human look either way)
+// and Wix Events ticket orders are now checked for "paid, no receipt".
+// NEW_CHECKS_FROM: these checks only look at receipts/orders from this ISO
+// date-time on — set it to the go-live moment so past sales (which the client
+// handles by hand) are not reported again. Empty = new checks off.
+const NEW_CHECKS_FROM = '';
+const SUSPECT_WINDOW_MINUTES = 15;
 
 const chunk = (arr, n) => {
   const out = [];
@@ -257,6 +275,72 @@ export function analyseReconciliation({ classified, receiptIndex, recentReceipts
   return { mismatches: unique, stats };
 }
 
+// Pure: duplicate receipts found on the receipts themselves (see above).
+export function findReceiptDuplicates(receipts, { fromMs = 0, windowMinutes = SUSPECT_WINDOW_MINUTES } = {}) {
+  const out = [];
+  const list = receipts
+    .filter(r => new Date(r.issuedAt || r._createdDate || 0).getTime() >= fromMs)
+    .sort((a, b) => new Date(a.issuedAt || a._createdDate).getTime() - new Date(b.issuedAt || b._createdDate).getTime());
+
+  const byPayment = new Map();
+  for (const r of list) {
+    if (!r.paymentId) continue;
+    if (!byPayment.has(r.paymentId)) byPayment.set(r.paymentId, []);
+    byPayment.get(r.paymentId).push(r);
+  }
+  const inPaymentDup = new Set();
+  for (const [pid, rs] of byPayment) {
+    if (rs.length < 2) continue;
+    rs.forEach(r => inPaymentDup.add(r._id));
+    out.push({
+      type: 'DUPLICATE_PAYMENT', key: `DUPLICATE_PAYMENT|${pid}`, orderId: rs[0].wixTxId, kind: rs[0].orderType,
+      amount: money(num(rs[0].amount)), currency: rs[0].currency,
+      detail: `Payment ${pid} has ${rs.length} receipts (${rs.map(r => `${r.orderType} ${r.amount} ${r.currency}`).join(', ')}).`
+    });
+  }
+
+  const windowMs = windowMinutes * 60 * 1000;
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (!a.contactId || inPaymentDup.has(a._id)) continue;
+    const ta = new Date(a.issuedAt || a._createdDate).getTime();
+    for (let j = i + 1; j < list.length; j++) {
+      const b = list[j];
+      const tb = new Date(b.issuedAt || b._createdDate).getTime();
+      if (tb - ta > windowMs) break;
+      if (b.contactId === a.contactId && Math.abs(num(a.amount) - num(b.amount)) <= AMOUNT_TOLERANCE && !inPaymentDup.has(b._id)) {
+        out.push({
+          type: 'DUPLICATE_SUSPECT', key: `DUPLICATE_SUSPECT|${a._id}|${b._id}`, orderId: a.wixTxId, kind: a.orderType,
+          amount: money(num(a.amount)), currency: a.currency,
+          detail: `Two receipts for the same buyer and amount ${Math.round((tb - ta) / 60000)} min apart: ` +
+            `${a.orderType} ${a.amount} ${a.currency} (${a.wixTxId}) and ${b.orderType} ${b.amount} ${b.currency} (${b.wixTxId}). ` +
+            `Either a double receipt, or the buyer really paid twice.`
+        });
+      }
+    }
+  }
+  return out;
+}
+
+// Pure: a Wix Events ticket order, shaped like classifyOrder()'s output.
+// Receipt keys match events.js handleEventOrder (wixTxId = order number,
+// submissionId = "event-order:<number>").
+export function classifyEventOrder(o) {
+  const grand = o.invoice?.grandTotal || o.totalPrice || {};
+  return {
+    id:            o.orderNumber,
+    number:        o.orderNumber,
+    kind:          'EVENT',
+    keys:          [o.orderNumber, `event-order:${o.orderNumber}`],
+    paymentStatus: o.status,
+    paid:          num(grand.value ?? grand.amount),
+    total:         num(grand.value ?? grand.amount),
+    currency:      grand.currency,
+    updatedAt:     new Date(o.updated || o.created || 0).getTime(),
+    createdAt:     new Date(o.created || 0).getTime()
+  };
+}
+
 export function buildEmailSummary(items) {
   const lines = items.slice(0, MAX_EMAIL_LINES).map(m => `• [${TYPE_LABEL[m.type] || m.type}] ${m.detail}`);
   if (items.length > MAX_EMAIL_LINES) {
@@ -315,6 +399,21 @@ async function fetchRecentOrders(since) {
     if (!cursor || meta?.hasNext === false) return { orders: all, truncated: false };
   }
   return { orders: all, truncated: true };
+}
+
+// PAID Wix Events ticket orders created since `since` (newest first, max 500).
+async function fetchRecentTicketOrders(since) {
+  /** @type {any} */
+  const listOrders = elevate(eventOrders.listOrders);
+  const out = [];
+  for (let page = 0; page < 5; page++) {
+    const res = await listOrders({ status: ['PAID'], fieldset: ['DETAILS', 'INVOICE'], limit: 100, offset: page * 100, sort: 'created:desc' });
+    const batch = res?.orders || [];
+    out.push(...batch);
+    if (batch.length < 100) break;
+    if (new Date(batch[batch.length - 1].created || 0).getTime() < since.getTime()) break;
+  }
+  return out.filter(o => new Date(o.created || 0).getTime() >= since.getTime());
 }
 
 async function fetchRecentReceipts(since) {
@@ -424,6 +523,21 @@ export async function reconcileReceipts() {
     const classified = orderList.map(classifyOrder);
     const recentReceipts = await fetchRecentReceipts(since);
 
+    // Dec 2026: ticket orders (only from NEW_CHECKS_FROM on — older tickets are
+    // handled by hand by the client and must not be reported again)
+    const newFromMs = NEW_CHECKS_FROM ? Math.max(new Date(NEW_CHECKS_FROM).getTime(), since.getTime()) : null;
+    let ticketNote = 'ticket check off';
+    if (newFromMs) {
+      try {
+        const tickets = await fetchRecentTicketOrders(new Date(newFromMs));
+        classified.push(...tickets.map(classifyEventOrder));
+        ticketNote = `${tickets.length} paid ticket order(s)`;
+      } catch (err) {
+        ticketNote = `ticket check FAILED: ${err?.message || err}`;
+        console.error('receiptReconcile: ticket orders could not be read:', err);
+      }
+    }
+
     const paidKeys = classified
       .filter(o => o.kind !== 'GIFT_CARD' && isPaidStatus(o.paymentStatus) && o.paid > 0)
       .flatMap(o => o.keys);
@@ -434,6 +548,7 @@ export async function reconcileReceipts() {
     const { mismatches, stats } = analyseReconciliation({
       classified, receiptIndex, recentReceipts, now: startedAt.getTime()
     });
+    if (newFromMs) mismatches.push(...findReceiptDuplicates(recentReceipts, { fromMs: newFromMs }));
 
     // 3. Which problems are new / not yet emailed
     const { known, alerted } = await fetchKnownKeys(mismatches.map(m => m.key));
@@ -489,7 +604,7 @@ export async function reconcileReceipts() {
     for (const m of mismatches) byType[m.type] = (byType[m.type] || 0) + 1;
     const summaryReason =
       `checked ${stats.ordersChecked} orders (${stats.paidOrdersChecked} paid) and ${stats.receiptsChecked} receipts since ${since.toISOString().slice(0, 10)}: ` +
-      `${mismatches.length} open problem(s), ${toLog.length} new` + (emailNote ? `, ${emailNote}` : '') +
+      `${mismatches.length} open problem(s), ${toLog.length} new, ${ticketNote}` + (emailNote ? `, ${emailNote}` : '') +
       (truncated ? ` — WARNING: order list hit the ${MAX_ORDER_PAGES * ORDERS_PAGE}-order cap, older orders in the window were not checked` : '');
     await writeLog({
       outcome: 'RECON_RUN', reason: summaryReason,
