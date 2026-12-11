@@ -1,0 +1,22 @@
+{
+  "devDependencies": {
+    "@wix/cli": "^1.0.0",
+    "@wix/eslint-plugin-cli": "^1.0.0",
+    "eslint": "^8.25.0",
+    "react": "16.14.0"
+  },
+  "dependencies": {
+    "@wix/benefit-programs": "1.0.276",
+    "@wix/ecom": "1.0.2515",
+    "@wix/bookings": "1.0.1847",
+    "@wix/referral": "1.0.458",
+    "@wix/pricing-plans": "1.0.461",
+    "@wix/essentials": "1.0.15",
+    "@wix/events": "1.0.1135"
+  },
+  "scripts": {
+    "postinstall": "wix sync-types",
+    "dev": "wix dev",
+    "lint": "eslint ."
+  }
+}
