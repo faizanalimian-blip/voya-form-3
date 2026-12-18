@@ -128,7 +128,7 @@ const TYPE_LABEL = {
 // NEW_CHECKS_FROM: these checks only look at receipts/orders from this ISO
 // date-time on — set it to the go-live moment so past sales (which the client
 // handles by hand) are not reported again. Empty = new checks off.
-const NEW_CHECKS_FROM = '';
+const NEW_CHECKS_FROM = '2026-12-18T00:00:00.000Z';
 const SUSPECT_WINDOW_MINUTES = 15;
 
 const chunk = (arr, n) => {

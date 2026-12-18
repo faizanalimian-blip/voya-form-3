@@ -31,13 +31,13 @@ const ADMIN_EMAIL_TEMPLATE_ID    = 'admin'; // re-enabled (was commented out as 
 const ADMIN_EMAIL      = 'hello@voyaform.com';
 const ADMIN_CONTACT_ID = '8940063e-cc85-4fb6-b49b-69e72fd644d4';
 
-// Who gets the admin "new order" notification: ONLY the developer, as admin
-// (faizanalimian@gmail.com, contact verified in the CRM, SUBSCRIBED). NOT the
-// studio (hello@voyaform.com / ADMIN_CONTACT_ID above): the client did not want
-// this email, which is why it was switched off. Triggered emails go to CRM
-// contact ids, so each person must exist as a contact in the site's CRM (Wix
-// dashboard → Contacts) and must not be unsubscribed.
-const ADMIN_NOTIFY_CONTACT_IDS = ['f3e7d9b7-9495-4d89-9f94-9bef3f170289'];
+// Admin "new order" notification: SWITCHED OFF (Bartosz, 15 Dec 2026: the
+// email contains client data — GDPR). Every sale is still traceable without
+// names or emails in ReceiptEventLog (order id, contact id, item, amount,
+// outcome). Error alerts (missing / double receipts) come from
+// receiptReconcile.js and go to hello@voyaform.com. To switch this email back
+// on, put CRM contact ids in this list.
+const ADMIN_NOTIFY_CONTACT_IDS = [];
 // ─────────────────────────────────────────────────────────────────────────────
 
 // ─── Helper: format a date for email display ──────────────────────────────────

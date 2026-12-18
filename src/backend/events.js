@@ -1209,15 +1209,17 @@ export async function wixEcom_onOrderPaymentStatusUpdated(event) {
 //
 // TWO SWITCHES, both must be set before ticket receipts start:
 //   TICKET_VAT_RATE       eparagony letter: 'A' = 23%, 'B' = 8%.
-//                         WAITING for Bartosz to confirm the rate.
+//                         Bartosz, 15 Dec 2026: event tickets 23% (A);
+//                         classes and passes stay 8% (B).
 //   TICKET_RECEIPTS_FROM  ISO date-time; only ticket orders created after it
-//                         get a receipt (set to the go-live moment, so no past
-//                         sale is ever receipted).
+//                         get a receipt, so no past sale is ever receipted.
+//                         The last paid ticket order before this was created
+//                         on 10 Dec 2026 (checked live 18 Dec).
 // Until both are set, a paid ticket is logged as UNHANDLED (visible in
 // ReceiptEventLog) and no receipt is issued.
 // ─────────────────────────────────────────────────────────────────────────────
-const TICKET_VAT_RATE      = '';
-const TICKET_RECEIPTS_FROM = '';
+const TICKET_VAT_RATE      = 'A';
+const TICKET_RECEIPTS_FROM = '2026-12-18T00:00:00.000Z';
 
 async function handleEventOrder(ev, eventName) {
   const orderNumber = ev?.orderNumber;
