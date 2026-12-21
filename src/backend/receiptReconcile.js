@@ -54,10 +54,13 @@ import { orders } from '@wix/ecom';           // already a dependency in package
 import { orders as eventOrders } from '@wix/events';   // already used by birthdayTickets.web.js
 import { triggeredEmails } from 'wix-crm-backend';
 import { elevate } from 'wix-auth';           // same import http-functions.js already uses
-// NOTE: wix-auth's elevate() is used for BOTH the Orders search (an SDK call) and
-// the triggered email. Verified live on 2026-11-18: the first hourly run read 188
-// orders with it, no permissions error. '@wix/essentials' (auth.elevate) is also
-// installed on the site but deliberately not imported here, since nothing needs it.
+import { auth } from '@wix/essentials';      // same import events.js already uses (live since Dec 2026)
+// NOTE: wix-auth's elevate() is used for the eCom Orders search and the
+// triggered email (verified live 2026-11-18: 188 orders read, no permissions
+// error). It does NOT work for the Wix Events API: on 21 Dec 2026 the ticket
+// check failed with "Requires WIX_EVENTS.READ_ORDERS permission". Ticket orders
+// are therefore read with '@wix/essentials' auth.elevate, exactly like
+// events.js reads them (eventOrders.getOrder, working live).
 
 const LOG_COLLECTION      = 'ReceiptEventLog';
 const RECEIPTS_COLLECTION = 'EparagonyReceipts';
@@ -404,7 +407,7 @@ async function fetchRecentOrders(since) {
 // PAID Wix Events ticket orders created since `since` (newest first, max 500).
 async function fetchRecentTicketOrders(since) {
   /** @type {any} */
-  const listOrders = elevate(eventOrders.listOrders);
+  const listOrders = auth.elevate(eventOrders.listOrders);
   const out = [];
   for (let page = 0; page < 5; page++) {
     const res = await listOrders({ status: ['PAID'], fieldset: ['DETAILS', 'INVOICE'], limit: 100, offset: page * 100, sort: 'created:desc' });
