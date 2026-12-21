@@ -9,6 +9,19 @@
 //      order flow — see the big comment block above the two wixEcom_* handlers
 //      below for why this was added and what remains unconfirmed about it.
 //
+// CLIENT RECEIPT RULES (Bartosz, Dec 2026) — every path below follows them:
+//   1. A receipt is issued ONLY when the amount is above 0 PLN
+//      (central guard in issueEparagonyReceipt + each handler).
+//   2. A plan added by hand and marked PAID (e.g. paid at the studio
+//      terminal) gets ONE receipt, with no Elavon payment behind it. It comes
+//      from the eCommerce order events (back-office orders are eCom orders;
+//      Wix gives a "Pay in Person" payment its own payment id).
+//   3. A plan or booking added as UNPAID never gets a receipt (PAID gate on
+//      every path). If it is later marked PAID, rule 2 applies.
+//   4. Online Elavon payments: exactly one receipt per payment (payment-id
+//      lock + order lock in issueEparagonyReceipt).
+//   Offline tests R1–R4 in 11-dec/offline-tests/test.mjs cover each rule.
+//
 // CONFIRMED FROM OFFICIAL eparagony.pl OpenAPI SPEC (documents_en_v3.yaml):
 //   Auth:     POST https://login.eparagony.pl/auth/token  (OAuth2 client_credentials)
 //   Receipt:  POST https://api.eparagony.pl/documents
